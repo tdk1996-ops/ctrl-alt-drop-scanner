@@ -10,6 +10,8 @@ import sys
 import json
 import time
 import re
+import html as html_lib
+import base64
 import socket
 import argparse
 import urllib.request
@@ -20,6 +22,41 @@ from datetime import datetime
 # Ensure utf-8 output on Windows terminals
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
+
+
+class _RotatingLogStream:
+    """Mirror stdout/stderr to a size-capped log file (essential under pythonw.exe)."""
+
+    def __init__(self, log_path, orig_stream=None, max_bytes=512 * 1024):
+        self.log_path = log_path
+        self.orig_stream = orig_stream
+        self.max_bytes = max_bytes
+
+    def write(self, data):
+        if self.orig_stream is not None:
+            try:
+                self.orig_stream.write(data)
+            except Exception:
+                pass
+        if data:
+            try:
+                if os.path.exists(self.log_path) and os.path.getsize(self.log_path) > self.max_bytes:
+                    old_path = self.log_path + ".old"
+                    if os.path.exists(old_path):
+                        os.remove(old_path)
+                    os.replace(self.log_path, old_path)
+                with open(self.log_path, "a", encoding="utf-8", errors="replace") as f:
+                    f.write(data)
+            except Exception:
+                pass
+        return len(data) if data else 0
+
+    def flush(self):
+        if self.orig_stream is not None:
+            try:
+                self.orig_stream.flush()
+            except Exception:
+                pass
 
 
 def load_env_file(filepath=".env"):
@@ -88,25 +125,45 @@ def fetch_playlist_html(url):
         raise RuntimeError(f"Failed to fetch playlist: {e}")
 
 
-FALLBACK_APPLE_TOKEN = (
-    "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ."
-    "eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzg5Njg4NzA5LCJleHAiOjE3OTU3MzY3MDksInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ."
-    "y0gd6YWyrUrZx-YZNZS0xVHkDHGr-kGZ9RrsWRfApGc2-_NNC968VsD36hRU33s5BBs4KdB7LIZTmYqPra097Q"
-)
-
 _CACHED_APPLE_TOKEN = None
 
 
-def get_apple_token(html=None):
-    """Get a valid Apple Music web Bearer token, using cache, extracting from JS, or fallback."""
+def _is_jwt_valid(token, leeway_sec=300):
+    """Verify a JWT Bearer token is structurally valid and not expired."""
+    if not token or token.count(".") != 2:
+        return False
+    try:
+        payload_b64 = token.split(".")[1]
+        padding = "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding).decode("utf-8"))
+        exp = payload.get("exp")
+        if exp is not None and (time.time() + leeway_sec) >= float(exp):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def get_apple_token(html=None, force_refresh=False):
+    """Extract a valid, unexpired Apple Music web Bearer token from Apple Music JS bundles."""
     global _CACHED_APPLE_TOKEN
-    if _CACHED_APPLE_TOKEN:
+    if not force_refresh and _CACHED_APPLE_TOKEN and _is_jwt_valid(_CACHED_APPLE_TOKEN):
         return _CACHED_APPLE_TOKEN
 
+    _CACHED_APPLE_TOKEN = None
     if html:
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-        js_paths = re.findall(r'src=["\']([^"\']*index[^"\']*\.js)["\']', html)
-        for js_path in js_paths:
+        # Prioritize index*.js bundles, then fall back to any other JS script tags on the page
+        priority_paths = re.findall(r'src=["\']([^"\']*index[^"\']*\.js)["\']', html)
+        all_paths = re.findall(r'<script[^>]+src=["\']([^"\']+\.js)["\']', html)
+        candidate_paths = []
+        seen_paths = set()
+        for p in priority_paths + all_paths:
+            if p not in seen_paths:
+                seen_paths.add(p)
+                candidate_paths.append(p)
+
+        for js_path in candidate_paths[:12]:
             js_url = "https://music.apple.com" + js_path if not js_path.startswith("http") else js_path
             try:
                 req = urllib.request.Request(js_url, headers=headers)
@@ -114,26 +171,32 @@ def get_apple_token(html=None):
                     content = resp.read().decode("utf-8", errors="ignore")
                     tokens = re.findall(r'eyJ0[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+', content)
                     for t in tokens:
-                        if len(t) > 200:
+                        if len(t) > 150 and _is_jwt_valid(t):
                             _CACHED_APPLE_TOKEN = t
                             return _CACHED_APPLE_TOKEN
             except Exception:
-                pass
+                continue
 
-    _CACHED_APPLE_TOKEN = FALLBACK_APPLE_TOKEN
-    return _CACHED_APPLE_TOKEN
+    raise RuntimeError("Could not extract a valid Apple Music web API token from playlist page.")
 
 
-def fetch_paginated_tracks(initial_next_url, playlist_id, html=None):
+def fetch_paginated_tracks(initial_next_url, playlist_id, html=None, playlist_url=None):
     """
     Fetch paginated tracks beyond the 300 track HTML cap using Apple Music's Web API.
+    Raises RuntimeError if pagination fails so partial track lists are never treated as complete.
     """
     global _CACHED_APPLE_TOKEN
     tracks = []
     token = get_apple_token(html)
     next_url = initial_next_url
+    seen_next_urls = set()
+    max_pages = 50
 
     while next_url:
+        if next_url in seen_next_urls or len(seen_next_urls) >= max_pages:
+            break
+        seen_next_urls.add(next_url)
+
         full_url = "https://amp-api.music.apple.com" + next_url if not next_url.startswith("http") else next_url
         headers = {
             "Authorization": f"Bearer {token}",
@@ -148,26 +211,29 @@ def fetch_paginated_tracks(initial_next_url, playlist_id, html=None):
                 res = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code == 401:
-                # Token expired or unauthorized; invalidate and retry with fresh/fallback token
+                # Token expired or rejected; refresh from fresh HTML if available and retry once
                 _CACHED_APPLE_TOKEN = None
-                token = get_apple_token(html)
+                fresh_html = html
+                if playlist_url:
+                    try:
+                        fresh_html = fetch_playlist_html(playlist_url)
+                    except Exception:
+                        pass
+                token = get_apple_token(fresh_html, force_refresh=True)
                 headers["Authorization"] = f"Bearer {token}"
                 try:
                     req = urllib.request.Request(full_url, headers=headers)
                     with urllib.request.urlopen(req, timeout=15) as resp:
                         res = json.loads(resp.read().decode("utf-8"))
                 except Exception as retry_err:
-                    print(f"Warning: Retry pagination failed: {retry_err}")
-                    break
+                    raise RuntimeError(f"Pagination retry failed after 401: {retry_err}") from retry_err
             else:
-                print(f"Warning: Pagination HTTP error {e.code}: {e.reason}")
-                break
+                raise RuntimeError(f"Pagination HTTP error {e.code}: {e.reason}") from e
         except Exception as e:
-            print(f"Warning: Pagination fetch error: {e}")
-            break
+            raise RuntimeError(f"Pagination fetch error: {e}") from e
 
-        if not res:
-            break
+        if not isinstance(res, dict):
+            raise RuntimeError("Unexpected non-JSON response during playlist pagination.")
 
         data = res.get("data", [])
         for item in data:
@@ -201,7 +267,7 @@ def parse_playlist(html, default_url=""):
     """
     # 1. Playlist Name
     title_match = re.search(r'<meta\s+property=["\']og:title["\']\s+content=["\'](.*?)["\']', html)
-    name = title_match.group(1) if title_match else "Apple Music Playlist"
+    name = html_lib.unescape(title_match.group(1)) if title_match else "Apple Music Playlist"
     # Clean standard suffixes like " by ... on Apple Music"
     if " by " in name and " on Apple Music" in name:
         name = name.split(" by ")[0]
@@ -277,21 +343,23 @@ def parse_playlist(html, default_url=""):
                                     "artist": artist,
                                     "url": song_url,
                                 })
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"Warning: Failed to parse serialized-server-data JSON: {e}")
 
     # Follow pagination beyond the 300 track HTML cap if nextIntent is present
     if next_intent and next_intent.get("url"):
         next_url = next_intent.get("url")
         playlist_id = next_intent.get("id") or ""
-        try:
-            paginated_tracks = fetch_paginated_tracks(next_url, playlist_id, html=html)
-            for pt in paginated_tracks:
-                if pt["id"] not in seen_ids:
-                    seen_ids.add(pt["id"])
-                    tracks.append(pt)
-        except Exception as e:
-            print(f"Warning: Failed to fetch paginated tracks: {e}")
+        paginated_tracks = fetch_paginated_tracks(
+            next_url,
+            playlist_id,
+            html=html,
+            playlist_url=playlist_url or default_url,
+        )
+        for pt in paginated_tracks:
+            if pt["id"] not in seen_ids:
+                seen_ids.add(pt["id"])
+                tracks.append(pt)
 
     # 5. Fallback for tracks using <meta property="music:song">
     if not tracks:
@@ -305,6 +373,9 @@ def parse_playlist(html, default_url=""):
                     "artist": "",
                     "url": link,
                 })
+
+    if not tracks and (song_count is None or song_count > 0):
+        raise RuntimeError("Failed to extract tracks from Apple Music playlist HTML.")
 
     # Update song_count: Apple's meta tag caps at 300, so tracks count is authoritative if higher
     if song_count is None or len(tracks) > song_count:
@@ -336,9 +407,17 @@ def send_telegram_message(token, chat_id, message_html, disable_preview=False):
         data=data,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        res_body = resp.read().decode("utf-8")
-        return json.loads(res_body)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res_body = resp.read().decode("utf-8")
+            return json.loads(res_body)
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"Telegram HTTP {e.code}: {err_body or e.reason}") from e
 
 
 def get_telegram_updates(token):
@@ -528,44 +607,60 @@ def save_state(filepath, state):
 
 
 def build_alert_message(playlist_name, playlist_url, added_count, total_count, new_tracks=None):
-    """Construct a clean, engaging Telegram HTML notification."""
+    """Construct a clean, HTML-safe Telegram notification within Telegram's 4096-char limit."""
     now_str = datetime.now().strftime("%b %d, %Y - %I:%M %p")
+    safe_playlist_name = html_lib.escape(playlist_name or "Apple Music Playlist", quote=True)
+    safe_playlist_url = html_lib.escape(playlist_url or "", quote=True)
+
     header_alert = (
         "🔥 <b>New track added!</b>"
         if added_count == 1
         else f"🔥 <b>+{added_count} new songs added!</b>"
     )
-    msg = [
-        f"🎧 <b>{playlist_name} Update!</b> 🎧",
+    header_lines = [
+        f"🎧 <b>{safe_playlist_name} Update!</b> 🎧",
         f"<i>{now_str}</i>\n",
         header_alert,
         f"📊 <b>Total tracks:</b> {total_count} songs\n",
     ]
+    footer_line = f'📁 <b>Full Playlist:</b>\n<a href="{safe_playlist_url}">{safe_playlist_url}</a>'
 
+    body_lines = []
     if new_tracks and len(new_tracks) > 0:
-        msg.append("<b>🎵 Newly Added Tracks:</b>")
-        preview_tracks = new_tracks[:20]
-        for t in preview_tracks:
-            title = t.get("title", "Unknown")
-            artist = t.get("artist", "")
-            song_url = t.get("url", "")
+        body_lines.append("<b>🎵 Newly Added Tracks:</b>")
+        max_total_chars = 3900
+        reserved = len("\n".join(header_lines)) + len(footer_line) + 120
+        used = len(body_lines[0])
+        shown = 0
+
+        for t in new_tracks[:20]:
+            title = html_lib.escape(t.get("title") or "Unknown", quote=True)
+            artist = html_lib.escape(t.get("artist") or "", quote=True)
+            song_url = html_lib.escape(t.get("url") or "", quote=True)
             bpm_info = t.get("bpm_info")
             artist_part = f" — {artist}" if artist else ""
             if song_url:
-                msg.append(f'• <a href="{song_url}"><b>{title}</b></a>{artist_part}')
+                entry_lines = [f'• <a href="{song_url}"><b>{title}</b></a>{artist_part}']
             else:
-                msg.append(f"• <b>{title}</b>{artist_part}")
+                entry_lines = [f"• <b>{title}</b>{artist_part}"]
 
             if bpm_info and bpm_info.get("annotation"):
-                msg.append(f"  ⚡ <i>{bpm_info['annotation']}</i>")
+                safe_annot = html_lib.escape(str(bpm_info["annotation"]), quote=True)
+                entry_lines.append(f"  ⚡ <i>{safe_annot}</i>")
 
+            entry_text = "\n".join(entry_lines)
+            if reserved + used + len(entry_text) + 1 > max_total_chars:
+                break
+            body_lines.extend(entry_lines)
+            used += len(entry_text) + 1
+            shown += 1
 
-        if len(new_tracks) > 20:
-            msg.append(f"<i>...and {len(new_tracks) - 20} more tracks</i>")
-        msg.append("")
+        remaining = len(new_tracks) - shown
+        if remaining > 0:
+            body_lines.append(f"<i>...and {remaining} more track{'s' if remaining != 1 else ''}</i>")
+        body_lines.append("")
 
-    msg.append(f'📁 <b>Full Playlist:</b>\n<a href="{playlist_url}">{playlist_url}</a>')
-    return "\n".join(msg)
+    return "\n".join(header_lines + body_lines + [footer_line])
 
 
 def run_scan(config, dry_run=False, force_alert=False, init_only=False):
@@ -604,7 +699,7 @@ def run_scan(config, dry_run=False, force_alert=False, init_only=False):
             "playlist_url": url,
             "last_notified_count": current_count,
             "last_notified_time": datetime.now().isoformat(),
-            "known_track_ids": [t["id"] for t in tracks],
+            "known_track_ids": sorted({t["id"] for t in tracks}),
             "last_seen_count": current_count,
             "last_scan_time": datetime.now().isoformat(),
         }
@@ -665,23 +760,22 @@ def run_scan(config, dry_run=False, force_alert=False, init_only=False):
             print("------------------------------------------\n")
         else:
             if not bot_token or not chat_id:
-                print("❌ Cannot send Telegram notification: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing!")
-            else:
-                print("Sending notification to Telegram channel...")
-                resp = send_telegram_message(bot_token, chat_id, msg)
-                if resp.get("ok"):
-                    print("✅ Notification successfully sent to Telegram!")
-                else:
-                    print(f"❌ Telegram API Error: {resp}")
+                raise RuntimeError("Cannot send Telegram notification: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.")
 
-            # Advance baseline
+            print("Sending notification to Telegram channel...")
+            resp = send_telegram_message(bot_token, chat_id, msg)
+            if not resp.get("ok"):
+                raise RuntimeError(f"Telegram API Error: {resp}")
+
+            print("✅ Notification successfully sent to Telegram!")
+
+            # Advance baseline only after Telegram delivery succeeds
             state["last_notified_count"] = current_count
             state["last_notified_time"] = datetime.now().isoformat()
-            # Merge known tracks
             current_ids = set(state.get("known_track_ids", []))
             for t in tracks:
                 current_ids.add(t["id"])
-            state["known_track_ids"] = list(current_ids)
+            state["known_track_ids"] = sorted(current_ids)
             save_state(state_file, state)
 
         return {
@@ -690,14 +784,10 @@ def run_scan(config, dry_run=False, force_alert=False, init_only=False):
             "total_count": current_count,
         }
     else:
-        # Still below threshold
+        # Still below threshold: preserve known_track_ids so pending tracks aren't lost before alerting
         needed = threshold - added_count
         print(f"⏳ Waiting for {needed} more song{'s' if needed != 1 else ''} to trigger notification.")
-        # If tracks were parsed, we can remember their IDs so we track them progressively
-        current_ids = set(state.get("known_track_ids", []))
-        for t in tracks:
-            current_ids.add(t["id"])
-        state["known_track_ids"] = list(current_ids)
+        state["known_track_ids"] = sorted(set(state.get("known_track_ids", [])))
         if not dry_run:
             save_state(state_file, state)
 
@@ -732,6 +822,10 @@ def run_listener_loop(config):
         print("Exiting duplicate process to avoid polling conflicts.")
         return
 
+    log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scanner.log")
+    sys.stdout = _RotatingLogStream(log_path, sys.stdout)
+    sys.stderr = _RotatingLogStream(log_path, sys.stderr)
+
     token = config.get("TELEGRAM_BOT_TOKEN")
     chat_id = str(config.get("TELEGRAM_CHAT_ID", ""))
     interval_sec = config.get("SCAN_INTERVAL_MINUTES", 30) * 60
@@ -740,7 +834,7 @@ def run_listener_loop(config):
     if not token:
         raise ValueError("TELEGRAM_BOT_TOKEN is required to run the listener.")
 
-    print("🎧 AppleBOT Interactive Listener Starting...")
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 🎧 AppleBOT Interactive Listener Starting...")
     print(f"• Listening for 'scan' command in channel/chat: {chat_id}")
     print(f"• Automatic periodic scans every {config.get('SCAN_INTERVAL_MINUTES', 30)} minutes.")
     print("Press Ctrl+C to stop.\n")
@@ -775,7 +869,7 @@ def run_listener_loop(config):
                 try:
                     run_scan(config)
                 except Exception as ex:
-                    print(f"Scheduled scan error: {ex}")
+                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Scheduled scan error: {ex}")
                 last_periodic_scan = now
 
             # Poll for new Telegram messages (10 seconds timeout)
@@ -788,11 +882,14 @@ def run_listener_loop(config):
                 if not msg_obj:
                     continue
 
-                text = (msg_obj.get("text") or "").strip().lower()
+                raw_text = (msg_obj.get("text") or "").strip()
+                cmd = raw_text.split()[0].lower() if raw_text else ""
+                if cmd.startswith("/") and "@" in cmd:
+                    cmd = cmd.split("@", 1)[0]
                 target_chat = str(msg_obj.get("chat", {}).get("id"))
 
-                if text in ["scan", "/scan", "!scan", "check", "/check"]:
-                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Received '{text}' command from chat {target_chat}!")
+                if cmd in ["scan", "/scan", "!scan", "check", "/check"]:
+                    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Received '{cmd}' command from chat {target_chat}!")
                     try:
                         send_telegram_message(
                             token,
@@ -810,15 +907,27 @@ def run_listener_loop(config):
                             )
                         elif res.get("action") == "alerted":
                             print("Drop alert sent successfully!")
+                            if chat_id and target_chat != chat_id:
+                                send_telegram_message(
+                                    token,
+                                    target_chat,
+                                    f"🚀 <b>Drop alert sent to channel!</b> (+{res.get('added_count')} new, {res.get('total_count')} total)",
+                                )
                     except Exception as ex:
-                        send_telegram_message(token, target_chat, f"❌ Error during scan: {ex}")
+                        safe_ex = html_lib.escape(str(ex), quote=True)
+                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Manual scan error: {ex}")
+                        try:
+                            send_telegram_message(token, target_chat, f"❌ Error during scan: <code>{safe_ex}</code>")
+                        except Exception as send_err:
+                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Failed to send error reply: {send_err}")
 
-                elif text in ["status", "/status"]:
+                elif cmd in ["status", "/status"]:
                     st = load_state(state_file)
                     if st:
+                        safe_pl_name = html_lib.escape(str(st.get("playlist_name", "")), quote=True)
                         status_text = (
                             f"📊 <b>Playlist Status:</b>\n"
-                            f"🎵 <b>{st.get('playlist_name')}</b>\n"
+                            f"🎵 <b>{safe_pl_name}</b>\n"
                             f"🔢 Total tracks: <b>{st.get('last_notified_count')}</b>\n"
                             f"🕒 Last checked: {st.get('last_scan_time', '')[:19].replace('T', ' ')}"
                         )
@@ -826,16 +935,25 @@ def run_listener_loop(config):
                         status_text = "📊 No state recorded yet."
                     send_telegram_message(token, target_chat, status_text)
 
-                elif text in ["help", "/help", "/start"]:
+                elif cmd in ["help", "/help", "/start"]:
                     help_text = (
                         "🤖 <b>AppleBOT Commands:</b>\n"
                         "• <code>scan</code> — Scan playlist immediately for new tracks\n"
-                        "• <code>status</code> — View current track count & last check"
+                        "• <code>status</code> — View current track count &amp; last check"
                     )
                     send_telegram_message(token, target_chat, help_text)
 
-        except urllib.error.URLError:
-            time.sleep(2)
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Telegram HTTP {e.code}: {err_body or e.reason}")
+            time.sleep(5 if e.code in (409, 429) else 3)
+        except urllib.error.URLError as e:
+            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Network error during poll: {e.reason}")
+            time.sleep(3)
         except Exception as e:
             print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Listener error: {e}")
             time.sleep(3)

@@ -12,3 +12,5 @@ env/
 # Temporary files
 *.tmp
 run_silent.vbs
+scanner.log
+scanner.log.old

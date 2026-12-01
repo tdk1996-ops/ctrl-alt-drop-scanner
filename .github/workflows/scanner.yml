@@ -1,9 +1,11 @@
 name: Apple Music Playlist Telegram Scanner
 
 on:
-  schedule:
-    # Run every 15 minutes in the cloud 24/7
-    - cron: '*/15 * * * *'
+  # Scheduled cloud scans disabled because the local Windows listener handles
+  # periodic scans + interactive Telegram commands (avoids duplicate alerts).
+  # Uncomment below if you switch back to cloud-only mode:
+  # schedule:
+  #   - cron: '*/15 * * * *'
   workflow_dispatch: # Allows manual trigger from GitHub UI
 
 jobs:
